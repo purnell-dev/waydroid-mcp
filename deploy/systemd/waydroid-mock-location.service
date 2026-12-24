@@ -1,0 +1,21 @@
+[Unit]
+Description=Waydroid mock location injector (generic test providers)
+After=waydroid-preflight.service
+Wants=waydroid-preflight.service
+
+[Service]
+Type=simple
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+# Null Island defaults — override MOCK_LAT/MOCK_LON in the env file.
+# Example (San Francisco, not a personal address): MOCK_LAT=37.7749 MOCK_LON=-122.4194
+Environment=MOCK_LAT=0.0
+Environment=MOCK_LON=0.0
+Environment=MOCK_ACCURACY=5
+Environment=MOCK_INTERVAL=5
+EnvironmentFile=-%h/.config/waydroid-computer-use.env
+ExecStart=%h/bin/waydroid-mock-location.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

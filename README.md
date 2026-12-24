@@ -37,7 +37,7 @@ flowchart LR
 | **Helper APK** | `helper-apk/` | AccessibilityService + loopback HTTP (`127.0.0.1:8768`) |
 | **Agent** | `agent/` | TypeScript loop + `HttpControlBackend` |
 | **Viewer** | `ui/` | Vite/React operator UI (default API `http://localhost:8765`) |
-| **Deploy** | `deploy/systemd/` | Headless Weston, session, preflight, control, MCP |
+| **Deploy** | `deploy/systemd/` | Headless Weston **or** GNOME `wayland-0`, session, preflight, control, MCP, optional mock location |
 
 Canonical HTTP action shapes: [`control/schema.json`](./control/schema.json)  
 (`screenshot` / `tap` / `swipe` / `type` / `keyevent`)
@@ -127,9 +127,9 @@ cd helper-apk
 
 Needs Android SDK 33. Documented in [`helper-apk/README.md`](./helper-apk/README.md). Preflight installs and enables the AccessibilityService when that APK path exists.
 
-### 9. Unattended headless (user systemd)
+### 9. Unattended (user systemd)
 
-See [`docs/ops-runbook.md`](./docs/ops-runbook.md). Units: Weston (headless + pixman) → session → preflight (ADB keys + helper) → control HTTP + MCP, plus keep-unfrozen + healthcheck.
+See [`docs/ops-runbook.md`](./docs/ops-runbook.md). Units: **headless Weston** (`wayland-waydroid`) **or** **GNOME `wayland-0`** → session → preflight (ADB keys + helper) → control HTTP + MCP, plus keep-unfrozen + healthcheck. Optional `waydroid-mock-location` for location-gated apps (generic `MOCK_LAT`/`MOCK_LON` only).
 
 ## PoC (flag only)
 
@@ -149,7 +149,8 @@ Implementation lives under **`agent/src/poc/`** (`TicTacToePocPolicy`) and [`doc
 | Doc | Contents |
 |-----|----------|
 | [`docs/architecture.md`](./docs/architecture.md) | Layers + action schema |
-| [`docs/ops-runbook.md`](./docs/ops-runbook.md) | Headless boot, freeze, ADB unauthorized, units |
+| [`docs/ops-runbook.md`](./docs/ops-runbook.md) | Headless Weston **or** GNOME `wayland-0`, freeze, ADB unauthorized, mock location, units |
+| [`docs/roadmap.md`](./docs/roadmap.md) | Prioritized engineering plan (P0 shipped / P1 next / P2 later) |
 | [`mcp_server/README.md`](./mcp_server/README.md) | FastMCP tools + auth |
 | [`helper-apk/README.md`](./helper-apk/README.md) | Companion AccessibilityService |
 | [`docs/community-survey.md`](./docs/community-survey.md) | Mobile GUI agents, scrcpy, GAPPS paths |

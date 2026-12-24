@@ -46,11 +46,13 @@ Templates live under `deploy/systemd/`. Copy env you need to `$HOME/.config/wayd
 
 | File | Role |
 |------|------|
-| `waydroid-weston-start.sh` / `.service` | Headless Weston + pixman; `WESTON_WIDTH/HEIGHT`, `WAYLAND_DISPLAY` |
-| `waydroid-session.service` | `waydroid session start` against that socket |
+| `waydroid-weston-start.sh` / `.service` | Headless Weston + pixman; `WESTON_WIDTH/HEIGHT`, `WAYLAND_DISPLAY=wayland-waydroid` |
+| `waydroid-session.service` | `waydroid session start` against the Weston socket |
+| `waydroid-session-gnome-start.sh` / `.service` | **Alternative:** GNOME/Mutter `wayland-0` (non-headless). Conflicts with Weston + headless session. Waits for `$XDG_RUNTIME_DIR/wayland-0`, sets `persist.waydroid.width`/`height` |
 | `waydroid-preflight.sh` / `.service` | Wait ≤90s for guest IP, adb_keys, `adb connect`, helper APK |
 | `waydroid-control-start.sh` / `.service` | Reconnect ADB, exec control HTTP (`127.0.0.1:8765`) |
 | `waydroid-mcp-start.sh` / `.service` | FastMCP Streamable HTTP (`127.0.0.1:8766`); requires `WAYDROID_MCP_TOKEN` |
+| `waydroid-mock-location.sh` / `.service` | Optional: loop `cmd location` test providers. `MOCK_LAT`/`MOCK_LON`/`MOCK_ACCURACY`/`MOCK_INTERVAL` (defaults `0.0,0.0`) |
 | `waydroid-control-healthcheck.sh` / `{service,timer}` | Restart control if `/health` unreachable; skip unauthorized/frozen |
 | `waydroid-keep-unfrozen.sh` / `{service,timer}` | Clear LXC `cgroup.freeze` when frozen |
 
@@ -58,30 +60,39 @@ Templates live under `deploy/systemd/`. Copy env you need to `$HOME/.config/wayd
 mkdir -p "$HOME/bin" "$HOME/.config/systemd/user"
 
 install -m 0755 deploy/systemd/waydroid-weston-start.sh "$HOME/bin/"
+install -m 0755 deploy/systemd/waydroid-session-gnome-start.sh "$HOME/bin/"
 install -m 0755 deploy/systemd/waydroid-preflight.sh "$HOME/bin/"
 install -m 0755 deploy/systemd/waydroid-control-start.sh "$HOME/bin/"
 install -m 0755 deploy/systemd/waydroid-mcp-start.sh "$HOME/bin/"
+install -m 0755 deploy/systemd/waydroid-mock-location.sh "$HOME/bin/"
 install -m 0755 deploy/systemd/waydroid-control-healthcheck.sh "$HOME/bin/"
 install -m 0755 deploy/systemd/waydroid-keep-unfrozen.sh "$HOME/bin/"
 
 install -m 0644 deploy/systemd/waydroid-weston.service "$HOME/.config/systemd/user/"
 install -m 0644 deploy/systemd/waydroid-session.service "$HOME/.config/systemd/user/"
+install -m 0644 deploy/systemd/waydroid-session-gnome.service "$HOME/.config/systemd/user/"
 install -m 0644 deploy/systemd/waydroid-preflight.service "$HOME/.config/systemd/user/"
 install -m 0644 deploy/systemd/waydroid-control.service "$HOME/.config/systemd/user/"
 install -m 0644 deploy/systemd/waydroid-mcp.service "$HOME/.config/systemd/user/"
+install -m 0644 deploy/systemd/waydroid-mock-location.service "$HOME/.config/systemd/user/"
 install -m 0644 deploy/systemd/waydroid-control-healthcheck.service "$HOME/.config/systemd/user/"
 install -m 0644 deploy/systemd/waydroid-control-healthcheck.timer "$HOME/.config/systemd/user/"
 install -m 0644 deploy/systemd/waydroid-keep-unfrozen.service "$HOME/.config/systemd/user/"
 install -m 0644 deploy/systemd/waydroid-keep-unfrozen.timer "$HOME/.config/systemd/user/"
 
 systemctl --user daemon-reload
+# Headless host (default): Weston + session.
 systemctl --user enable --now waydroid-weston.service
 systemctl --user enable --now waydroid-session.service
+# GNOME laptop (instead of the two lines above):
+# systemctl --user enable --now waydroid-session-gnome.service
 systemctl --user enable --now waydroid-preflight.service
 systemctl --user enable --now waydroid-control.service
 systemctl --user enable --now waydroid-mcp.service
 systemctl --user enable --now waydroid-control-healthcheck.timer
 systemctl --user enable --now waydroid-keep-unfrozen.timer
+# Optional, location-gated apps (set MOCK_LAT/MOCK_LON in the env file first):
+# systemctl --user enable --now waydroid-mock-location.service
 ```
 
 The launchers assume the repo at `$HOME/waydroid-computer-use`. Override with `WAYDROID_REPO` / `CONTROL_SCRIPT` in `~/.config/waydroid-computer-use.env` or a drop-in.
@@ -116,6 +127,41 @@ weston --backend=headless --renderer=pixman --width=1080 --height=1920 --socket=
 export WAYLAND_DISPLAY=wayland-waydroid
 waydroid session start
 ```
+
+**GNOME / Mutter (`wayland-0`, non-headless):** do **not** start Weston. Wait for
+the desktop socket, size the Android window, then start the session. The user
+unit `waydroid-session-gnome.service` does this (`Conflicts=` the Weston path).
+
+```bash
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+export WAYLAND_DISPLAY=wayland-0
+# block until Mutter is up
+while [[ ! -S "$XDG_RUNTIME_DIR/wayland-0" ]]; do sleep 1; done
+waydroid prop set persist.waydroid.width 1080    # or WESTON_WIDTH / WAYDROID_WIDTH
+waydroid prop set persist.waydroid.height 1920
+waydroid session start
+```
+
+A size change may need a session restart to take effect. `wm size` (not the
+Wayland output size) remains the tap coordinate space.
+
+**Mock location (location-gated apps):** Waydroid has no GNSS. Enable the
+optional user unit after setting generic coordinates in
+`~/.config/waydroid-computer-use.env` (never commit real addresses):
+
+```bash
+# ~/.config/waydroid-computer-use.env  (gitignored)
+# MOCK_LAT=0.0
+# MOCK_LON=0.0
+# Example only: San Francisco
+# MOCK_LAT=37.7749
+# MOCK_LON=-122.4194
+# MOCK_ACCURACY=5
+# MOCK_INTERVAL=5
+systemctl --user enable --now waydroid-mock-location.service
+```
+
+Agents can also call MCP `set_mock_location(latitude, longitude, accuracy=5)`.
 
 **Always-on Android tips:** `stay_on_while_plugged_in`, long `screen_off_timeout`, and/or `svc power stayon true` via `adb shell`. Prefer these plus the unfreeze timer over relying on `suspend_action` alone (`freeze` vs `stop`).
 

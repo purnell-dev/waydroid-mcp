@@ -46,6 +46,8 @@ EXPECTED_TOOLS = {
     "clipboard_set",
     "logcat",
     "recover",
+    "wait_for_element",
+    "set_mock_location",
 }
 
 
@@ -366,6 +368,40 @@ def test_launch_app_package_only_via_mcp(driver: WaydroidDriver, fake_runner: Fa
     assert any("cmd package resolve-activity" in j for j in joined)
     assert any("am start -n com.android.settings/.Settings" in j for j in joined)
     assert not any("monkey" in j for j in joined)
+
+
+def test_wait_for_element_and_mock_location_via_mcp(
+    driver: WaydroidDriver, fake_runner: FakeRunner
+) -> None:
+    mcp = create_mcp(driver)
+    waited = _as_dict(_call(mcp, "wait_for_element", {"text": "Play Store", "timeout_ms": 1000}))
+    assert waited.get("ok") is True
+    assert waited.get("op") == "wait_for_element"
+    assert waited.get("matched", {}).get("text") == "Play Store"
+
+    loc = _as_dict(
+        _call(mcp, "set_mock_location", {"latitude": 0.0, "longitude": 0.0, "accuracy": 5.0})
+    )
+    assert loc.get("ok") is True
+    assert loc.get("providers") == ["gps", "network", "fused"]
+    shells = [" ".join(c) for c in fake_runner.calls]
+    assert any("appops set 2000 android:mock_location allow" in s for s in shells)
+
+    missing = _as_dict(_call(mcp, "wait_for_element", {"timeout_ms": 50}))
+    assert missing.get("ok") is False
+    assert missing.get("error") == "missing_field"
+
+
+def test_scroll_via_mcp_stays_in_inner_viewport(
+    driver: WaydroidDriver, fake_runner: FakeRunner
+) -> None:
+    mcp = create_mcp(driver)
+    body = _as_dict(_call(mcp, "scroll", {"direction": "up"}))
+    assert body.get("ok") is True
+    assert body.get("op") == "scroll"
+    assert body.get("y1") >= int(1888 * 0.24)
+    assert body.get("y2") <= int(1888 * 0.76)
+    assert body.get("target") == "viewport"
 
 
 def test_ui_tree_helper_missing_message(fake_runner: FakeRunner) -> None:
