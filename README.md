@@ -1,4 +1,4 @@
-# waydroid-computer-use
+# waydroid-mcp
 
 **Computer-use for [Waydroid](https://waydro.id/) on Fedora**: see the Android screen, tap/swipe/type, and drive apps from an agent, MCP client, or a human operator UI.
 
