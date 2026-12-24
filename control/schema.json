@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/branpurn/waydroid-computer-use/control/schema.json",
+  "$id": "https://github.com/purnell-dev/waydroid-mcp/control/schema.json",
   "title": "WaydroidComputerUseAction",
   "description": "Action envelope for Waydroid computer-use control plane",
   "oneOf": [
