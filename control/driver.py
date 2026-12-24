@@ -93,6 +93,15 @@ HELPER_PACKAGE = "dev.purnell.waydroidhelper"
 HELPER_SERVICE = "dev.purnell.waydroidhelper/.HelperService"
 DEFAULT_HELPER_REMOTE_PORT = 8768
 DEFAULT_HELPER_HOST_PORT = 18768
+# Keep scroll endpoints inside the inner viewport so the gesture does not
+# start in a collapsed app bar / status bar (production: ~10–20% of height).
+DEFAULT_SCROLL_MARGIN = 0.25
+DEFAULT_WAIT_TIMEOUT_MS = 10_000
+DEFAULT_WAIT_POLL_MS = 250
+MAX_WAIT_TIMEOUT_MS = 120_000
+MIN_WAIT_POLL_MS = 50
+SHELL_UID = 2000
+MOCK_LOCATION_PROVIDERS = ("gps", "network", "fused")
 
 # Friendly Android key names → keycodes. Numeric codes also accepted.
 KEYCODES: dict[str, int] = {
@@ -521,6 +530,109 @@ def match_ui_nodes(
             continue
         matches.append(node)
     return matches
+
+
+def node_bounds(node: dict[str, Any]) -> tuple[int, int, int, int] | None:
+    """Return ``(left, top, right, bottom)`` from a helper-APK UI node, if present."""
+    bounds = node.get("bounds")
+    if isinstance(bounds, dict):
+        l, t, r, b = bounds.get("left"), bounds.get("top"), bounds.get("right"), bounds.get("bottom")
+        if all(isinstance(v, (int, float)) for v in (l, t, r, b)):
+            return int(l), int(t), int(r), int(b)
+    if isinstance(bounds, (list, tuple)) and len(bounds) >= 4:
+        return int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3])
+    return None
+
+
+def node_area(bounds: tuple[int, int, int, int]) -> int:
+    left, top, right, bottom = bounds
+    return max(0, right - left) * max(0, bottom - top)
+
+
+def largest_scrollable_node(nodes: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Pick the largest ``scrollable`` node that has bounds."""
+    best: dict[str, Any] | None = None
+    best_area = 0
+    for node in nodes:
+        if not node.get("scrollable"):
+            continue
+        bounds = node_bounds(node)
+        if bounds is None:
+            continue
+        area = node_area(bounds)
+        if area > best_area:
+            best = node
+            best_area = area
+    return best
+
+
+def scroll_gesture_points(
+    direction: str,
+    *,
+    left: int,
+    top: int,
+    right: int,
+    bottom: int,
+    distance: float = 0.6,
+    margin: float = DEFAULT_SCROLL_MARGIN,
+) -> tuple[int, int, int, int]:
+    """Return ``(x1, y1, x2, y2)`` for a scroll swipe inside a safe inner rect.
+
+    Endpoints stay within ``[margin, 1-margin]`` of the target rectangle so the
+    gesture does not start in a status bar or collapsed app header. ``distance``
+    is a fraction of the full axis length, clamped to the inner span (so the
+    default 0.6 scroll is a full 25%–75% swipe, never a 10%–90% swipe).
+    """
+    d = direction.lower().strip()
+    if d not in {"up", "down", "left", "right"}:
+        raise DriverError("direction must be up, down, left, or right", code="invalid_direction")
+    dist = max(0.05, min(0.95, float(distance)))
+    m = max(0.0, min(0.45, float(margin)))
+    width = max(1, int(right) - int(left))
+    height = max(1, int(bottom) - int(top))
+
+    inner_left = int(left) + int(round(width * m))
+    inner_right = int(right) - int(round(width * m))
+    inner_top = int(top) + int(round(height * m))
+    inner_bottom = int(bottom) - int(round(height * m))
+    if inner_right <= inner_left:
+        inner_left, inner_right = int(left), int(right)
+        if inner_right <= inner_left:
+            inner_right = inner_left + 1
+    if inner_bottom <= inner_top:
+        inner_top, inner_bottom = int(top), int(bottom)
+        if inner_bottom <= inner_top:
+            inner_bottom = inner_top + 1
+
+    cx = (inner_left + inner_right) // 2
+    cy = (inner_top + inner_bottom) // 2
+
+    if d in {"up", "down"}:
+        inner_span = inner_bottom - inner_top
+        travel = min(int(round(dist * height)), inner_span)
+        travel = max(1, travel)
+        extra = max(0, inner_span - travel)
+        offset = extra // 2
+        if d == "up":
+            y1 = inner_top + offset
+            y2 = y1 + travel
+        else:
+            y1 = inner_bottom - offset
+            y2 = y1 - travel
+        return cx, y1, cx, y2
+
+    inner_span = inner_right - inner_left
+    travel = min(int(round(dist * width)), inner_span)
+    travel = max(1, travel)
+    extra = max(0, inner_span - travel)
+    offset = extra // 2
+    if d == "left":
+        x1 = inner_left + offset
+        x2 = x1 + travel
+    else:
+        x1 = inner_right - offset
+        x2 = x1 - travel
+    return x1, cy, x2, cy
 
 
 class WaydroidDriver:
@@ -1064,29 +1176,87 @@ class WaydroidDriver:
         direction: str,
         distance: float = 0.6,
         duration_ms: int = 400,
+        *,
+        margin: float = DEFAULT_SCROLL_MARGIN,
+        text: str | None = None,
+        content_desc: str | None = None,
+        resource_id: str | None = None,
+        use_largest_scrollable: bool = False,
     ) -> dict[str, Any]:
-        """Scroll the current window. `down` means reveal content below (swipe up)."""
+        """Scroll inside a safe inner viewport. `down` reveals content below (swipe up).
+
+        Default endpoints stay in the inner 25%–75% of the target rect so the
+        gesture does not start in a status bar or collapsed app header. Optional
+        ``text`` / ``content_desc`` / ``resource_id`` target a specific container
+        from ``ui_tree`` (same matcher as ``tap_element``). ``use_largest_scrollable``
+        picks the largest scrollable node when no matcher is given; helper
+        failures fall back to the full ``wm size`` viewport.
+        """
         self.require_device()
         d = direction.lower().strip()
         if d not in {"up", "down", "left", "right"}:
             raise DriverError("direction must be up, down, left, or right", code="invalid_direction")
         dist = max(0.05, min(0.95, float(distance)))
         w, h = self.wm_size()
-        cx, cy = w // 2, h // 2
-        span_x = int(w * dist / 2)
-        span_y = int(h * dist / 2)
-        if d == "down":
-            x1, y1, x2, y2 = cx, cy + span_y, cx, cy - span_y
-        elif d == "up":
-            x1, y1, x2, y2 = cx, cy - span_y, cx, cy + span_y
-        elif d == "left":
-            x1, y1, x2, y2 = cx - span_x, cy, cx + span_x, cy
-        else:
-            x1, y1, x2, y2 = cx + span_x, cy, cx - span_x, cy
+        left, top, right, bottom = 0, 0, w, h
+        target = "viewport"
+        matched: dict[str, Any] | None = None
+
+        if any([text, content_desc, resource_id]):
+            matches = self.find_ui_element_matches(
+                text=text, content_desc=content_desc, resource_id=resource_id
+            )
+            if not matches:
+                raise DriverError("no matching UI element", code="element_not_found")
+            node = matches[0]
+            bounds = node_bounds(node)
+            if bounds is None:
+                raise DriverError("UI node has no center/bounds", code="element_bounds")
+            left, top, right, bottom = bounds
+            target = "element"
+            matched = {
+                "text": node.get("text"),
+                "contentDesc": node.get("contentDesc") or node.get("content_desc"),
+                "resourceId": node.get("resourceId") or node.get("resource_id"),
+                "scrollable": bool(node.get("scrollable")),
+                "bounds": {"left": left, "top": top, "right": right, "bottom": bottom},
+            }
+        elif use_largest_scrollable:
+            try:
+                tree = self.ui_tree(interactive_only=False)
+                node = largest_scrollable_node(flatten_ui_nodes(tree))
+            except HelperUnavailable:
+                node = None
+            if node is not None:
+                bounds = node_bounds(node)
+                if bounds is not None:
+                    left, top, right, bottom = bounds
+                    target = "largest_scrollable"
+                    matched = {
+                        "text": node.get("text"),
+                        "contentDesc": node.get("contentDesc") or node.get("content_desc"),
+                        "resourceId": node.get("resourceId") or node.get("resource_id"),
+                        "scrollable": True,
+                        "bounds": {"left": left, "top": top, "right": right, "bottom": bottom},
+                    }
+
+        x1, y1, x2, y2 = scroll_gesture_points(
+            d,
+            left=left,
+            top=top,
+            right=right,
+            bottom=bottom,
+            distance=dist,
+            margin=margin,
+        )
         result = self.swipe(x1, y1, x2, y2, duration_ms=duration_ms)
         result["op"] = "scroll"
         result["direction"] = d
         result["distance"] = dist
+        result["margin"] = float(margin)
+        result["target"] = target
+        if matched is not None:
+            result["matched"] = matched
         return result
 
     def type_text(
@@ -1414,16 +1584,20 @@ class WaydroidDriver:
             query={"interactive_only": "true" if interactive_only else "false"},
         )
 
-    def tap_element(
+    def find_ui_element_matches(
         self,
         text: str | None = None,
         content_desc: str | None = None,
         resource_id: str | None = None,
-        index: int = 0,
-    ) -> dict[str, Any]:
+    ) -> list[dict[str, Any]]:
+        """Match helper-APK nodes: interactive tree first, then full-tree fallback.
+
+        Same matcher as ``tap_element``. Empty list means not found; helper
+        failures raise ``HelperUnavailable``.
+        """
         if not any([text, content_desc, resource_id]):
             raise DriverError(
-                "tap_element requires text, content_desc, or resource_id",
+                "requires text, content_desc, or resource_id",
                 code="missing_field",
             )
         # Prefer clickable/interactive nodes (fast). Labels like Settings'
@@ -1445,6 +1619,18 @@ class WaydroidDriver:
                 content_desc=content_desc,
                 resource_id=resource_id,
             )
+        return matches
+
+    def tap_element(
+        self,
+        text: str | None = None,
+        content_desc: str | None = None,
+        resource_id: str | None = None,
+        index: int = 0,
+    ) -> dict[str, Any]:
+        matches = self.find_ui_element_matches(
+            text=text, content_desc=content_desc, resource_id=resource_id
+        )
         if not matches:
             raise DriverError("no matching UI element", code="element_not_found")
         if index < 0 or index >= len(matches):
@@ -1467,6 +1653,148 @@ class WaydroidDriver:
         result["match_count"] = len(matches)
         return result
 
+    def wait_for_element(
+        self,
+        text: str | None = None,
+        content_desc: str | None = None,
+        resource_id: str | None = None,
+        index: int = 0,
+        timeout_ms: int = DEFAULT_WAIT_TIMEOUT_MS,
+        poll_interval_ms: int = DEFAULT_WAIT_POLL_MS,
+        *,
+        sleeper: Callable[[float], None] | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> dict[str, Any]:
+        """Poll ``ui_tree`` until a matching node appears, or raise ``wait_timeout``.
+
+        Reuses the same matcher + interactive-then-full-tree fallback as
+        ``tap_element``. Timeout is capped at ``MAX_WAIT_TIMEOUT_MS``.
+        """
+        timeout = max(1, min(int(timeout_ms), MAX_WAIT_TIMEOUT_MS))
+        interval = max(MIN_WAIT_POLL_MS, min(int(poll_interval_ms), timeout))
+        sleep_fn = sleeper or time.sleep
+        now_fn = clock or time.monotonic
+        deadline = now_fn() + timeout / 1000.0
+        started = now_fn()
+        polls = 0
+        matches: list[dict[str, Any]] = []
+        while True:
+            polls += 1
+            matches = self.find_ui_element_matches(
+                text=text, content_desc=content_desc, resource_id=resource_id
+            )
+            if matches:
+                break
+            remaining = deadline - now_fn()
+            if remaining <= 0:
+                raise DriverError(
+                    f"timed out after {timeout}ms waiting for UI element "
+                    f"(text={text!r}, content_desc={content_desc!r}, "
+                    f"resource_id={resource_id!r})",
+                    code="wait_timeout",
+                )
+            sleep_fn(min(interval / 1000.0, remaining))
+
+        if index < 0 or index >= len(matches):
+            raise DriverError(
+                f"element index {index} out of range (n={len(matches)})",
+                code="element_index",
+            )
+        node = matches[index]
+        cx, cy = _node_center(node)
+        waited_ms = max(0, int(round((now_fn() - started) * 1000)))
+        return {
+            "ok": True,
+            "op": "wait_for_element",
+            "matched": {
+                "text": node.get("text"),
+                "contentDesc": node.get("contentDesc") or node.get("content_desc"),
+                "resourceId": node.get("resourceId") or node.get("resource_id"),
+                "index": index,
+                "cx": cx,
+                "cy": cy,
+            },
+            "match_count": len(matches),
+            "polls": polls,
+            "waited_ms": waited_ms,
+            "timeout_ms": timeout,
+            "poll_interval_ms": interval,
+        }
+
+    def set_mock_location(
+        self,
+        latitude: float,
+        longitude: float,
+        accuracy: float = 5.0,
+    ) -> dict[str, Any]:
+        """Inject a test location via Android 13 ``cmd location providers``.
+
+        Waydroid has no GNSS hardware; ``location_mode=3`` alone is not enough.
+        Enables shell mock-location (UID 2000), turns location on, and sets
+        ``gps`` / ``network`` / ``fused`` test providers. Coordinates must be
+        supplied by the caller — this method never hardcodes an address.
+        """
+        self.require_device()
+        try:
+            lat = float(latitude)
+            lon = float(longitude)
+            acc = float(accuracy)
+        except (TypeError, ValueError) as e:
+            raise DriverError("latitude, longitude, and accuracy must be numbers", code="invalid_location") from e
+        if not -90.0 <= lat <= 90.0:
+            raise DriverError("latitude must be between -90 and 90", code="invalid_location")
+        if not -180.0 <= lon <= 180.0:
+            raise DriverError("longitude must be between -180 and 180", code="invalid_location")
+        if acc <= 0:
+            raise DriverError("accuracy must be > 0 meters", code="invalid_location")
+
+        loc = f"{lat},{lon}"
+        acc_s = str(acc)
+        steps: list[dict[str, Any]] = []
+
+        def step(*args: str) -> bool:
+            p = self.run_adb("shell", *args, check=False)
+            detail = (self._decode(p.stdout) + self._decode(p.stderr)).strip()[:200]
+            ok = p.returncode == 0
+            steps.append({"argv": list(args), "ok": ok, "detail": detail or None})
+            return ok
+
+        step("appops", "set", str(SHELL_UID), "android:mock_location", "allow")
+        step("settings", "put", "secure", "location_mode", "3")
+        step("cmd", "location", "set-location-enabled", "true")
+
+        providers_ok: list[str] = []
+        for provider in MOCK_LOCATION_PROVIDERS:
+            step("cmd", "location", "providers", "add-test-provider", provider)
+            step("cmd", "location", "providers", "set-test-provider-enabled", provider, "true")
+            if step(
+                "cmd",
+                "location",
+                "providers",
+                "set-test-provider-location",
+                provider,
+                "--location",
+                loc,
+                "--accuracy",
+                acc_s,
+            ):
+                providers_ok.append(provider)
+
+        if not providers_ok:
+            raise DriverError(
+                "failed to set gps/network/fused test provider location",
+                code="mock_location_failed",
+            )
+        return {
+            "ok": True,
+            "op": "set_mock_location",
+            "latitude": lat,
+            "longitude": lon,
+            "accuracy": acc,
+            "providers": providers_ok,
+            "steps": steps,
+        }
+
     def clipboard_get(self) -> dict[str, Any]:
         h = self.helper_health()
         if not h.get("ok"):
@@ -1488,13 +1816,10 @@ def _node_center(node: dict[str, Any]) -> tuple[int, int]:
     center = node.get("center")
     if isinstance(center, (list, tuple)) and len(center) >= 2:
         return int(center[0]), int(center[1])
-    bounds = node.get("bounds")
-    if isinstance(bounds, dict):
-        l, t, r, b = bounds.get("left"), bounds.get("top"), bounds.get("right"), bounds.get("bottom")
-        if all(isinstance(v, int) for v in (l, t, r, b)):
-            return (int(l) + int(r)) // 2, (int(t) + int(b)) // 2
-    if isinstance(bounds, (list, tuple)) and len(bounds) >= 4:
-        return (int(bounds[0]) + int(bounds[2])) // 2, (int(bounds[1]) + int(bounds[3])) // 2
+    bounds = node_bounds(node)
+    if bounds is not None:
+        l, t, r, b = bounds
+        return (l + r) // 2, (t + b) // 2
     raise DriverError("UI node has no center/bounds", code="element_bounds")
 
 

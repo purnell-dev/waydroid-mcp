@@ -178,6 +178,7 @@ class FakeHelper:
         self.fail = False
         self.full_tree: dict[str, Any] | None = None
         self.ui_tree_queries: list[bool] = []
+        self.tree_fn: Any = None
 
     def __call__(self, req: Request, timeout: float) -> FakeHelperResponse:
         if self.fail:
@@ -193,7 +194,10 @@ class FakeHelper:
             qs = parse_qs(parsed.query)
             interactive = (qs.get("interactive_only") or ["true"])[0].lower() != "false"
             self.ui_tree_queries.append(interactive)
-            payload = self.tree if interactive else (self.full_tree or self.tree)
+            if self.tree_fn is not None:
+                payload = self.tree_fn(interactive)
+            else:
+                payload = self.tree if interactive else (self.full_tree or self.tree)
             return FakeHelperResponse(payload)
         if path == "/type" and method == "POST":
             self.typed.append(body)

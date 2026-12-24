@@ -4,6 +4,8 @@ Reliable, scriptable actions against the Waydroid Android UI.
 
 Shared driver: [`driver.py`](./driver.py) (ADB + optional helper APK). HTTP and MCP both call it.
 
+MCP-only helpers on the same driver (not in the 5-op HTTP schema): `wait_for_element` (poll `ui_tree`), `set_mock_location` (Android 13 test providers), and `scroll` inner-viewport targeting. See [`docs/roadmap.md`](../docs/roadmap.md).
+
 ## HTTP API
 
 ```bash

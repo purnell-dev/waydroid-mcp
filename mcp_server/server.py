@@ -120,7 +120,10 @@ def create_mcp(driver: WaydroidDriver | None = None, **fastmcp_kwargs: Any) -> F
             "Computer-use tools for a Waydroid Android guest. Coordinates are "
             "absolute pixels in `wm size` / screenshot PNG space (not Weston "
             "output size). UI trees and Unicode typing require the helper APK; "
-            "uiautomator is not used."
+            "uiautomator is not used. After launch_app or navigation, call "
+            "wait_for_element instead of sleeping. scroll stays inside the "
+            "inner 25%–75% viewport so it does not start in app headers. "
+            "Location-gated apps need set_mock_location (Waydroid has no GNSS)."
         ),
         **fastmcp_kwargs,
     }
@@ -276,13 +279,81 @@ def create_mcp(driver: WaydroidDriver | None = None, **fastmcp_kwargs: Any) -> F
         distance: float = 0.6,
         settle_ms: int = 0,
         return_screenshot: bool = False,
+        duration_ms: int = 400,
+        text: str | None = None,
+        content_desc: str | None = None,
+        resource_id: str | None = None,
+        use_largest_scrollable: bool = False,
     ) -> Any:
-        """Scroll the current window. `down` reveals content below (finger swipe up)."""
+        """Scroll inside a safe inner viewport (25%–75% of the target rect).
+
+        `down` reveals content below (finger swipe up). Optional text /
+        content_desc / resource_id target a specific container from ui_tree.
+        use_largest_scrollable picks the largest scrollable node when set.
+        Default signature (direction + distance) is unchanged.
+        """
         try:
-            result = drv.scroll(direction, distance=float(distance))
+            result = drv.scroll(
+                direction,
+                distance=float(distance),
+                duration_ms=int(duration_ms),
+                text=text,
+                content_desc=content_desc,
+                resource_id=resource_id,
+                use_largest_scrollable=bool(use_largest_scrollable),
+            )
         except DriverError as e:
             return _err(e)
         return _with_shot(drv, result, settle_ms=settle_ms, return_screenshot=return_screenshot)
+
+    @mcp.tool()
+    def wait_for_element(
+        text: str | None = None,
+        content_desc: str | None = None,
+        resource_id: str | None = None,
+        index: int = 0,
+        timeout_ms: int = 10_000,
+        poll_interval_ms: int = 250,
+    ) -> dict[str, Any]:
+        """Poll ui_tree until a matching node appears (or timeout).
+
+        Reuses tap_element's matcher and interactive-then-full-tree fallback.
+        Prefer this over sleeping 6–10s after launch_app or navigation.
+        timeout_ms is capped at 120s. Requires text, content_desc, or resource_id.
+        """
+        try:
+            return drv.wait_for_element(
+                text=text,
+                content_desc=content_desc,
+                resource_id=resource_id,
+                index=int(index),
+                timeout_ms=int(timeout_ms),
+                poll_interval_ms=int(poll_interval_ms),
+            )
+        except DriverError as e:
+            return _err(e)
+
+    @mcp.tool()
+    def set_mock_location(
+        latitude: float,
+        longitude: float,
+        accuracy: float = 5.0,
+    ) -> dict[str, Any]:
+        """Inject a test GNSS/network/fused location (Android 13 cmd location).
+
+        Waydroid has no GNSS hardware; location_mode=3 is not enough for
+        location-gated apps. Allows mock location for shell UID 2000 and
+        sets gps, network, and fused test providers. Pass coordinates
+        explicitly — there is no baked-in address.
+        """
+        try:
+            return drv.set_mock_location(
+                latitude=float(latitude),
+                longitude=float(longitude),
+                accuracy=float(accuracy),
+            )
+        except DriverError as e:
+            return _err(e)
 
     @mcp.tool()
     def type_text(

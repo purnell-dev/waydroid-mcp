@@ -16,8 +16,9 @@ Let an agent **see** and **act** on a Waydroid Android UI: screenshot → decide
 4. **Control plane** — `control/driver.py` primitives on the Waydroid host:
    - `screenshot` → PNG/JPEG bytes (`wm size` metadata)
    - `tap` / `long_press` / `swipe` / `drag` / `scroll` / `type_text` / `keyevent`
-   - helper APK: `ui_tree`, UTF-8 type, clipboard (`uiautomator` is not used)
-5. **Runtime** — Waydroid session on Fedora; ADB into the Android container; user systemd (Weston, preflight, freeze).
+   - helper APK: `ui_tree`, `wait_for_element`, UTF-8 type, clipboard (`uiautomator` is not used)
+   - `set_mock_location` (Android 13 test providers; Waydroid has no GNSS)
+5. **Runtime** — Waydroid session on Fedora; ADB into the Android container; user systemd (headless Weston **or** GNOME `wayland-0`, preflight, freeze, optional mock location).
 
 ## Action schema
 

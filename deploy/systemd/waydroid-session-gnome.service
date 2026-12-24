@@ -1,0 +1,26 @@
+[Unit]
+Description=Waydroid session (GNOME wayland-0, non-headless)
+# Use this instead of waydroid-weston.service + waydroid-session.service
+# when a GNOME/Mutter session already owns wayland-0.
+Conflicts=waydroid-weston.service waydroid-session.service
+After=graphical-session.target
+Wants=graphical-session.target
+
+[Service]
+Type=simple
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=WAYDROID_WIDTH=1080
+Environment=WAYDROID_HEIGHT=1920
+EnvironmentFile=-%h/.config/waydroid-computer-use.env
+# Wait for Mutter's compositor socket before starting the session.
+ExecStartPre=/bin/sh -c 'n=0; while [ ! -S "${XDG_RUNTIME_DIR}/wayland-0" ]; do n=$((n+1)); [ "$n" -gt 60 ] && echo "wayland-0 not ready" >&2 && exit 1; sleep 1; done'
+ExecStartPre=/bin/sh -c 'waydroid prop set persist.waydroid.width "${WAYDROID_WIDTH:-1080}" || true'
+ExecStartPre=/bin/sh -c 'waydroid prop set persist.waydroid.height "${WAYDROID_HEIGHT:-1920}" || true'
+ExecStart=%h/bin/waydroid-session-gnome-start.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=90
+
+[Install]
+WantedBy=default.target

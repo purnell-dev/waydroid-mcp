@@ -6,17 +6,21 @@ from control.driver import (
     AdbNotFound,
     AdbState,
     AdbUnauthorized,
+    DEFAULT_SCROLL_MARGIN,
     DriverConfig,
     DriverError,
     HelperUnavailable,
+    MOCK_LOCATION_PROVIDERS,
     SCREENSHOT_SSE_MAX_RAW_BYTES,
     WaydroidDriver,
     encode_adb_text,
     flatten_ui_nodes,
+    largest_scrollable_node,
     map_screenshot_coords,
     parse_launcher_component,
     png_dimensions,
     resolve_key,
+    scroll_gesture_points,
 )
 from tests.conftest import FakeHelper, FakeProc, FakeRunner, make_noise_png, make_png
 
@@ -241,11 +245,148 @@ def test_type_text_falls_back_to_ascii_adb(fake_runner: FakeRunner) -> None:
     assert any("input text hello%sworld" in j for j in joined)
 
 
-def test_scroll_uses_wm_size(driver: WaydroidDriver, fake_runner: FakeRunner) -> None:
-    fake_runner.set_shell("input", "swipe", "540", "1510", "540", "377", "400")
+def _inner(size: int, margin: float = DEFAULT_SCROLL_MARGIN) -> tuple[int, int]:
+    lo = int(round(size * margin))
+    hi = size - int(round(size * margin))
+    return lo, hi
+
+
+def test_scroll_gesture_stays_in_inner_viewport_portrait() -> None:
+    w, h = 1080, 1888
+    x1, y1, x2, y2 = scroll_gesture_points("up", left=0, top=0, right=w, bottom=h)
+    y_lo, y_hi = _inner(h)
+    x_lo, x_hi = _inner(w)
+    assert y_lo <= y1 <= y_hi
+    assert y_lo <= y2 <= y_hi
+    assert x_lo <= x1 <= x_hi
+    assert y1 < y2  # finger moves down to reveal content above
+    # Must not start near the status bar / collapsed app bar (~10% of height).
+    assert y1 >= int(h * 0.24)
+    assert y1 / h == pytest.approx(0.25, abs=0.02)
+
+
+def test_scroll_gesture_stays_in_inner_viewport_landscape_1920x1080() -> None:
+    w, h = 1920, 1080
+    x1, y1, x2, y2 = scroll_gesture_points("up", left=0, top=0, right=w, bottom=h)
+    y_lo, y_hi = _inner(h)
+    assert (x1, y1, x2, y2) == (w // 2, y_lo, w // 2, y_hi)
+    assert y1 == int(round(h * 0.25)) == 270
+    assert y2 == h - int(round(h * 0.25)) == 810
+    assert y1 / h == pytest.approx(0.25, abs=0.01)
+    down = scroll_gesture_points("down", left=0, top=0, right=w, bottom=h)
+    assert down == (w // 2, y_hi, w // 2, y_lo)
+    left = scroll_gesture_points("left", left=0, top=0, right=w, bottom=h)
+    x_lo, x_hi = _inner(w)
+    assert left[0] == x_lo and left[2] == x_hi
+    assert y_lo <= left[1] <= y_hi
+
+
+def test_scroll_gesture_clamps_large_distance_to_inner_span() -> None:
+    w, h = 1080, 1920
+    a = scroll_gesture_points("down", left=0, top=0, right=w, bottom=h, distance=0.6)
+    b = scroll_gesture_points("down", left=0, top=0, right=w, bottom=h, distance=0.95)
+    # Both exceed the 50% inner span, so they produce the same 25%–75% swipe.
+    assert a == b
+    assert a[1] / h == pytest.approx(0.75, abs=0.02)
+    assert a[3] / h == pytest.approx(0.25, abs=0.02)
+
+
+def test_scroll_gesture_rejects_bad_direction() -> None:
+    with pytest.raises(DriverError) as e:
+        scroll_gesture_points("diagonal", left=0, top=0, right=100, bottom=100)
+    assert e.value.code == "invalid_direction"
+
+
+def test_scroll_uses_inner_viewport(driver: WaydroidDriver, fake_runner: FakeRunner) -> None:
+    w, h = 1080, 1888
+    y_lo, y_hi = _inner(h)
+    expected = ["input", "swipe", "540", str(y_hi), "540", str(y_lo), "400"]
+    fake_runner.set_shell(*expected)
     out = driver.scroll("down", distance=0.6)
     assert out["direction"] == "down"
     assert out["op"] == "scroll"
+    assert out["target"] == "viewport"
+    joined = [" ".join(c) for c in fake_runner.calls]
+    assert any(" ".join(expected) in j for j in joined)
+
+
+def test_scroll_landscape_wm_size(fake_runner: FakeRunner) -> None:
+    fake_runner.set_shell("wm", "size", stdout="Physical size: 1920x1080\n")
+    y_lo, y_hi = _inner(1080)
+    fake_runner.set_shell("input", "swipe", "960", str(y_lo), "960", str(y_hi), "400")
+    drv = WaydroidDriver(
+        DriverConfig(serial="192.0.2.10:5555", freeze_path="/nope"),
+        runner=fake_runner,
+    )
+    out = drv.scroll("up")
+    assert out["ok"] is True
+    y1, y2 = out["y1"], out["y2"]
+    assert y1 == 270
+    assert y2 == 810
+    assert y1 / 1080 == pytest.approx(0.25, abs=0.01)
+
+
+def _scrollable_tree() -> dict:
+    return {
+        "ok": True,
+        "nodes": [
+            {
+                "text": "Header",
+                "contentDesc": "",
+                "resourceId": "app:id/toolbar",
+                "class": "android.widget.Toolbar",
+                "clickable": False,
+                "scrollable": False,
+                "bounds": {"left": 0, "top": 0, "right": 1080, "bottom": 200},
+                "cx": 540,
+                "cy": 100,
+            },
+            {
+                "text": "",
+                "contentDesc": "Feed",
+                "resourceId": "app:id/recycler",
+                "class": "androidx.recyclerview.widget.RecyclerView",
+                "clickable": False,
+                "scrollable": True,
+                "bounds": {"left": 0, "top": 200, "right": 1080, "bottom": 1800},
+                "cx": 540,
+                "cy": 1000,
+            },
+        ],
+    }
+
+
+def test_largest_scrollable_node() -> None:
+    node = largest_scrollable_node(flatten_ui_nodes(_scrollable_tree()))
+    assert node is not None
+    assert node["resourceId"] == "app:id/recycler"
+
+
+def test_scroll_targets_named_and_largest_scrollable(
+    driver: WaydroidDriver, fake_runner: FakeRunner
+) -> None:
+    helper: FakeHelper = driver._test_helper  # type: ignore[attr-defined]
+    helper.tree = _scrollable_tree()
+    helper.full_tree = _scrollable_tree()
+    # Inner 25%–75% of the recycler (top=200, bottom=1800, height=1600).
+    inner_top = 200 + int(round(1600 * 0.25))
+    inner_bottom = 1800 - int(round(1600 * 0.25))
+    fake_runner.set_shell(
+        "input", "swipe", "540", str(inner_bottom), "540", str(inner_top), "400"
+    )
+    named = driver.scroll("down", resource_id="app:id/recycler")
+    assert named["target"] == "element"
+    assert named["matched"]["resourceId"] == "app:id/recycler"
+    assert named["y1"] == inner_bottom
+    assert named["y2"] == inner_top
+
+    fake_runner.calls.clear()
+    fake_runner.set_shell(
+        "input", "swipe", "540", str(inner_bottom), "540", str(inner_top), "400"
+    )
+    auto = driver.scroll("down", use_largest_scrollable=True)
+    assert auto["target"] == "largest_scrollable"
+    assert auto["matched"]["resourceId"] == "app:id/recycler"
 
 
 def test_parse_launcher_component() -> None:
@@ -574,3 +715,135 @@ def test_adb_not_found_on_run(fake_runner: FakeRunner) -> None:
     drv = WaydroidDriver(DriverConfig(serial="x"), runner=fake_runner)
     with pytest.raises(AdbNotFound):
         drv.run_adb("get-state")
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def now(self) -> float:
+        return self.t
+
+    def sleep(self, seconds: float) -> None:
+        self.t += seconds
+
+
+def test_wait_for_element_returns_on_first_poll(driver: WaydroidDriver) -> None:
+    clock = _FakeClock()
+    out = driver.wait_for_element(text="Play Store", sleeper=clock.sleep, clock=clock.now)
+    assert out["ok"] is True
+    assert out["op"] == "wait_for_element"
+    assert out["matched"]["text"] == "Play Store"
+    assert out["polls"] == 1
+    assert out["waited_ms"] == 0
+
+
+def test_wait_for_element_polls_until_match(driver: WaydroidDriver) -> None:
+    helper: FakeHelper = driver._test_helper  # type: ignore[attr-defined]
+    empty = {"ok": True, "nodes": []}
+    found = helper.tree
+    n = {"i": 0}
+
+    def tree_fn(interactive: bool) -> dict:
+        n["i"] += 1
+        # Two queries per miss (interactive + full). Appear on third request.
+        return found if n["i"] >= 3 else empty
+
+    helper.tree_fn = tree_fn
+    clock = _FakeClock()
+    out = driver.wait_for_element(
+        text="Play Store",
+        timeout_ms=5000,
+        poll_interval_ms=250,
+        sleeper=clock.sleep,
+        clock=clock.now,
+    )
+    assert out["ok"] is True
+    assert out["polls"] == 2
+    assert out["waited_ms"] == 250
+    assert helper.ui_tree_queries == [True, False, True]
+
+
+def test_wait_for_element_full_tree_fallback(driver: WaydroidDriver) -> None:
+    helper: FakeHelper = driver._test_helper  # type: ignore[attr-defined]
+    helper.tree = _search_parent_tree()
+    helper.full_tree = _search_full_tree()
+    helper.ui_tree_queries.clear()
+    clock = _FakeClock()
+    out = driver.wait_for_element(text="Search", sleeper=clock.sleep, clock=clock.now)
+    assert out["matched"]["text"] == "Search"
+    assert helper.ui_tree_queries == [True, False]
+
+
+def test_wait_for_element_timeout(driver: WaydroidDriver) -> None:
+    helper: FakeHelper = driver._test_helper  # type: ignore[attr-defined]
+    helper.tree = {"ok": True, "nodes": []}
+    helper.full_tree = {"ok": True, "nodes": []}
+    clock = _FakeClock()
+    with pytest.raises(DriverError) as e:
+        driver.wait_for_element(
+            text="Never",
+            timeout_ms=400,
+            poll_interval_ms=100,
+            sleeper=clock.sleep,
+            clock=clock.now,
+        )
+    assert e.value.code == "wait_timeout"
+    assert clock.t == pytest.approx(0.4, abs=0.02)
+
+
+def test_wait_for_element_requires_matcher(driver: WaydroidDriver) -> None:
+    with pytest.raises(DriverError) as e:
+        driver.wait_for_element()
+    assert e.value.code == "missing_field"
+
+
+def test_set_mock_location_enables_test_providers(
+    driver: WaydroidDriver, fake_runner: FakeRunner
+) -> None:
+    out = driver.set_mock_location(37.7749, -122.4194, accuracy=8.0)
+    assert out["ok"] is True
+    assert out["op"] == "set_mock_location"
+    assert out["latitude"] == 37.7749
+    assert out["longitude"] == -122.4194
+    assert out["accuracy"] == 8.0
+    assert out["providers"] == list(MOCK_LOCATION_PROVIDERS)
+    shells = _shell_args(fake_runner)
+    assert "appops set 2000 android:mock_location allow" in shells
+    assert "settings put secure location_mode 3" in shells
+    assert "cmd location set-location-enabled true" in shells
+    for provider in MOCK_LOCATION_PROVIDERS:
+        assert f"cmd location providers add-test-provider {provider}" in shells
+        assert f"cmd location providers set-test-provider-enabled {provider} true" in shells
+        assert (
+            f"cmd location providers set-test-provider-location {provider} "
+            "--location 37.7749,-122.4194 --accuracy 8.0"
+        ) in shells
+
+
+def test_set_mock_location_rejects_invalid_coords(driver: WaydroidDriver) -> None:
+    with pytest.raises(DriverError) as e:
+        driver.set_mock_location(100.0, 0.0)
+    assert e.value.code == "invalid_location"
+    with pytest.raises(DriverError) as e:
+        driver.set_mock_location(0.0, -200.0)
+    assert e.value.code == "invalid_location"
+    with pytest.raises(DriverError) as e:
+        driver.set_mock_location(0.0, 0.0, accuracy=0)
+    assert e.value.code == "invalid_location"
+
+
+def test_set_mock_location_raises_when_all_providers_fail(
+    driver: WaydroidDriver, fake_runner: FakeRunner
+) -> None:
+    fake_runner.set_shell(
+        "cmd",
+        "location",
+        "providers",
+        "set-test-provider-location",
+        stderr="failed\n",
+        returncode=1,
+    )
+    with pytest.raises(DriverError) as e:
+        driver.set_mock_location(0.0, 0.0)
+    assert e.value.code == "mock_location_failed"
